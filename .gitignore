@@ -1,0 +1,11 @@
+# Only distribution files belong in this repository.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/install.sh
+!/rollback.sh
+!/config/
+/config/*
+!/config/desktop.json
+!/config/shortcuts.ron
