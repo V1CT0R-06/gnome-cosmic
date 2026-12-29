@@ -68,6 +68,54 @@ def setting(key, default=''):
         raw = read(Path('/usr/share/cosmic')/key)
     return raw.decode() if raw is not None else default
 
+def dark_theme():
+    from urllib.request import urlopen
+    rev = 'c066dacba37704c38c6a71cc58d9e5191099dced'
+    url = f'https://raw.githubusercontent.com/CodePolygon/cosmic-themes/{rev}/GNOME/GNOME%20Adwaita%20Dark.ron'
+    with urlopen(url,timeout=30) as response:
+        raw = response.read(65536)
+    if digest(raw) != 'ba76c9935a2fe1204c6e3977ca812f0cabaeee405dc618fc937de0d2bb310f3f':
+        sys.exit('Unexpected CodePolygon theme checksum.')
+
+    # Import in isolation. COSMIC also writes wallpapers and other theme bundles.
+    mode = 'com.system76.CosmicTheme.Mode/v1/'
+    active = 'Dark' if setting(mode+'is_dark','true').strip()=='true' else 'Light'
+    source = f'com.system76.CosmicTheme.{active}/v2/'
+    theme = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(HOME=tmp, XDG_CONFIG_HOME=tmp+'/.config', PATH=os.environ['PATH'],
+                   LANG='en_US.UTF-8', DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent')
+        path = Path(tmp)/'dark.ron'
+        path.write_text(raw.decode().replace('name: "cosmic-dark"', 'name: "GNOME Adwaita Dark"'))
+        subprocess.run(['cosmic-settings','appearance','import',path],env=env,check=True,stdout=subprocess.DEVNULL)
+        generated = Path(tmp)/'.config/cosmic'
+        keep = ('corner_radii','spacing','gaps','cursor_theme','mono_font','font','icon_theme')
+        for component in ('Dark.Builder','Dark'):
+            prefix = f'com.system76.CosmicTheme.{component}/v2/'
+            for item in sorted((generated/prefix).iterdir()):
+                theme[prefix+item.name] = (setting(source+item.name,item.read_text())
+                                           if item.name in keep else item.read_text())
+        if theme.get('com.system76.CosmicTheme.Dark/v2/name') != '"GNOME Adwaita Dark"':
+            sys.exit('COSMIC could not import GNOME Adwaita Dark.')
+        if shutil.which('fc-list'):
+            families = subprocess.check_output(['fc-list',':','family'],env=env,text=True)
+            available = set(families.replace(',', '\n').splitlines())
+            for family in ('Adwaita Sans','Cantarell'):
+                if family in available:
+                    for k in theme:
+                        if k.endswith('/font'):
+                            theme[k] = re.sub(r'family: "[^"]*"',f'family: "{family}"',theme[k])
+                    break
+    if Path('/usr/share/icons/Adwaita/index.theme').is_file():
+        for k in theme:
+            if k.endswith('/icon_theme'):
+                theme[k] = '"Adwaita"'
+        theme['com.system76.CosmicTk/v1/icon_theme'] = '"Adwaita"'
+    if setting(mode+'auto_switch').strip()=='true':
+        theme[mode+'auto_switch'] = 'false'
+    theme[mode+'is_dark'] = 'true'
+    return theme
+
 def check_version():
     if platform.machine() != 'x86_64' or not shutil.which('dpkg-query'):
         sys.exit('Requires x86-64 Linux with dpkg and COSMIC 1.12.x.')
@@ -182,20 +230,29 @@ if not undo:
 key = digest(Path('/etc/machine-id').read_bytes()+os.fsencode(home))[:20]
 backup = Path.cwd()/'backup'
 record = backup/(key+'.json')
-if backup.is_symlink() or record.is_symlink():
+theme_record = backup/(key+'.theme.json')
+if backup.is_symlink() or record.is_symlink() or theme_record.is_symlink():
     sys.exit('Refusing to use a symlinked backup.')
 if not check and (not undo or backup.exists()):
     backup.mkdir(exist_ok=True)
     lock = os.open(backup,os.O_RDONLY)
     fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
 state = json.loads(record.read_text()) if record.exists() else None
+appearance = json.loads(theme_record.read_text()) if theme_record.exists() else None
+if appearance and not state:
+    sys.exit('Missing desktop rollback record.')
 if undo and not state:
     print('No installation recorded for this user.')
     sys.exit(0)
 
 wings = 'com.system76.CosmicPanel.Panel/v1/plugins_wings'
 profile = state['after'] if state else make_profile()
-old = state['before'] if state else {}
+desktop_keys = set(profile)
+theme = appearance['after'] if appearance else ({} if undo else dark_theme())
+profile = {**profile, **theme}
+old = dict(state['before']) if state else {}
+if appearance:
+    old.update(appearance['before'])
 
 # Preflight every managed key before building or changing files.
 settings = {}
@@ -205,9 +262,9 @@ for name,value in profile.items():
         sys.exit('Invalid configuration path')
     raw = read(path)
     current = raw.decode() if raw is not None else None
-    if not state:
+    if name not in old:
         old[name] = current
-    if state and old[name] == value:
+    if old[name] == value:
         continue
     if current not in (old[name],value):
         sys.exit(f'Local edit preserved. Review {path}')
@@ -245,16 +302,23 @@ if needs_build:
         built = build(Path(tmp))
     owned = {p.name:digest(raw) for p,raw in built.items()}
     changes = {p:(None,raw) for p,raw in built.items()}
+def snapshot(keys, **extra):
+    changed = [k for k in profile if k in keys and profile[k]!=old[k]]
+    return json.dumps(dict(before={k:old[k] for k in changed},
+                           after={k:profile[k] for k in changed},**extra),indent=2).encode()
+
+# Upgrading an existing profile must leave its original rollback record intact.
+if not appearance and not undo:
+    changes = {theme_record:(None,snapshot(theme)), **changes}
 if not state:
-    keys = [k for k in profile if profile[k]!=old[k]]
-    snapshot = json.dumps(dict(before={k:old[k] for k in keys},
-                               after={k:profile[k] for k in keys},owned=owned),indent=2).encode()
-    changes = {record:(None,snapshot), **changes}
+    changes = {record:(None,snapshot(desktop_keys,owned=owned)), **changes}
 changes.update(settings)
 if undo:
     for path,raw in present.items():
         if path.name in owned and raw is not None:
             changes[path] = (raw,None)
+    if appearance:
+        changes[theme_record] = (read(theme_record),None)
     changes[record] = (read(record),None)
 
 def write(path,content,mode):
